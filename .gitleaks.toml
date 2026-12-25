@@ -1,0 +1,9 @@
+title = "ServiceRadar MIBs"
+
+[extend]
+useDefault = true
+
+# MIB object names such as key counters look like secrets, and a few MIBs print an
+# example key in a DESCRIPTION.
+[allowlist]
+paths = ['''^mibs/''']

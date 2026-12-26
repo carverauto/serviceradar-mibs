@@ -1,0 +1,136 @@
+# Compiles the MIBs of a version tag and publishes them. RELEASING.md describes the tags and
+# the signing key.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Runs a release again. Choose the tag as the ref to run on.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RELEASE: ${{ github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$RELEASE" =~ ^v[1-9][0-9]{0,8}$ ]]; then
+            echo "::error::$RELEASE is not a release tag. Tags are v1, v2, v3 and so on."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$RELEASE is not on the main branch."
+            exit 1
+          fi
+      - name: Read the commit of the compiler
+        id: compiler
+        run: |
+          commit="$(cat COMPILER_COMMIT)"
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error file=COMPILER_COMMIT::COMPILER_COMMIT is not set. It has to be the full" \
+              "commit of carverauto/serviceradar whose rust/snmp-mib-compiler compiles this release."
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Test the scripts
+        run: python3 -m unittest
+      - name: Check the files
+        run: python3 -m tools.check
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: carverauto/serviceradar
+          ref: ${{ steps.compiler.outputs.commit }}
+          path: compiler
+          persist-credentials: false
+      - name: Build the compiler
+        working-directory: compiler
+        run: |
+          rustup toolchain install
+          cargo build --locked --release --package snmp-mib-compiler --bin snmp-mib-compile
+      - name: Compile twice, with the files in opposite order
+        run: |
+          compile() {
+            compiler/target/release/snmp-mib-compile --manifest "$1" --output "$2" \
+              --memory-mib 8192 --cpu-seconds 900 --output-mib 2048
+          }
+          python3 -m tools.compiler_manifest compiler-manifest.json
+          python3 -m tools.compiler_manifest compiler-manifest-reversed.json --reverse-files
+          compile compiler-manifest.json compiled
+          compile compiler-manifest-reversed.json compiled-reversed
+          sha256sum compiled/* compiled-reversed/*
+          diff --recursive --brief compiled compiled-reversed
+      - name: Check the lists against the catalog
+        run: python3 -m tools.check --compiled compiled
+      - name: Build the files of the release
+        run: |
+          generated_at="$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+          python3 -m tools.build_release --compiled compiled --generated-at "$generated_at" \
+            --output release
+          cat release/contents.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release
+          path: release
+      - name: Check that the release is the newest
+        run: |
+          published="$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.draft | not) | .tag_name')"
+          highest="$(sed -n 's/^v\([1-9][0-9]*\)$/\1/p' <<< "$published" | sort -n | tail -n 1)"
+          if (( ${RELEASE#v} <= ${highest:-0} )); then
+            echo "::error::$RELEASE is not higher than v$highest, which is published."
+            exit 1
+          fi
+      - name: Sign the index
+        env:
+          MIB_SIGNING_KEY: ${{ secrets.MIB_SIGNING_KEY }}
+        run: python3 -m tools.sign_index --release "$RELEASE" --directory release
+      - name: Publish, with the index last
+        run: |
+          # A draft that a failed run left behind.
+          if gh release view "$RELEASE" > /dev/null 2>&1; then
+            gh release delete "$RELEASE" --yes
+          fi
+          gh release create "$RELEASE" --draft --verify-tag --title "$RELEASE" \
+            --notes "Compiled with carverauto/serviceradar@$(cat COMPILER_COMMIT)."
+          gh release upload "$RELEASE" release/objects/*
+          gh release upload "$RELEASE" "release/serviceradar-mibs-$RELEASE.tar"
+          gh release upload "$RELEASE" release/index.json
+          gh release edit "$RELEASE" --draft=false --latest

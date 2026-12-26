@@ -1,0 +1,7 @@
+__pycache__/
+/compiler-manifest.json
+/compiler-manifest-reversed.json
+/compiler/
+/compiled/
+/compiled-reversed/
+/release/
